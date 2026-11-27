@@ -1,0 +1,224 @@
+RELIABLE WEBHOOK PROCESSOR
+Project walkthrough and operating guide
+
+WHAT THIS PROJECT DOES
+
+This application receives webhook events, stores them durably in PostgreSQL,
+and lets independent background workers process them. A small Next.js page
+shows each event, its status, payload, attempts, worker IDs, and error. An
+operator can ask the system to retry an event after it reaches permanent
+failure.
+
+The application deliberately simulates the order-processing action instead
+of calling a real payment, shipping, or order service. This makes retries,
+worker crashes, and duplicate deliveries safe to demonstrate locally.
+
+STARTING THE APPLICATION
+
+From the repository root, with Docker Desktop running:
+
+    docker compose up
+
+Compose builds and starts PostgreSQL, the NestJS API, the Next.js frontend,
+and two separate worker containers. Wait until the database health check is
+healthy and the other containers are running. The services are:
+
+    Operations page: http://localhost:3000
+    API:             http://localhost:3001
+    PostgreSQL:      127.0.0.1:5433 (host access only)
+
+To rebuild after changing source code:
+
+    docker compose up --build
+
+To stop the services while preserving the database volume:
+
+    docker compose down
+
+To remove the database volume and all stored application data (destructive):
+
+    docker compose down -v
+
+PGADMIN CONNECTION
+
+Register a server in pgAdmin and use these connection fields:
+
+    Host name/address: 127.0.0.1
+    Port:              5433
+    Maintenance DB:    webhooks
+    Username:          webhooks
+    Password:          webhooks
+
+The port is mapped to localhost only. In pgAdmin, expand Servers, the server
+you registered, Databases, webhooks, Schemas, public, and Tables. Refresh the
+Tables node if pgAdmin was already open when the database started. The three
+tables created automatically by the API and worker at startup are:
+
+    webhook_events      One durable row per unique event ID and its queue state.
+    processing_attempts Append-only attempt history, including worker and result.
+    processed_orders    The simulated business result; one row per event ID.
+
+No manual SQL script or JSON file is needed to create the tables. The
+idempotent schema setup in backend/src/database.ts runs at service startup.
+
+SUBMITTING AN EVENT
+
+Example request:
+
+    curl -X POST http://localhost:3001/webhooks \
+      -H "content-type: application/json" \
+      -d '{"eventId":"order-1001","type":"order.created","data":{"orderId":"ORD-1001"}}'
+
+The API checks that eventId and type are non-empty strings and data is a JSON
+object. It inserts the event into PostgreSQL and only then replies HTTP 202.
+eventId is the idempotency key: repeated deliveries return accepted, but the
+first stored payload remains unchanged. An invalid shape receives HTTP 400.
+
+The data.orderId field is checked during processing. If it is missing or is
+not a non-empty string, processing fails and follows the ordinary retry path.
+This intentionally demonstrates that acceptance into the durable queue is
+separate from successful business processing.
+
+EVENT LIFECYCLE AND WORKER COORDINATION
+
+An event starts as pending. Each worker repeatedly asks PostgreSQL for one
+eligible event. A short database transaction selects a ready pending row or
+an expired processing row using FOR UPDATE SKIP LOCKED. The row lock prevents
+two workers from claiming that same row in the claim transaction. The worker
+sets processing status, records its owner and lease expiry, increments attempt
+counters, and adds a processing_attempts row before committing the claim.
+
+The worker then obtains a PostgreSQL session-level advisory lock for the event
+ID. This is held while the simulated work runs. Lease renewals normally keep
+other workers from reclaiming a slow event. If a lease does expire while the
+original session is still alive (for example, a paused process), a new worker
+can claim the event but must wait for that event's advisory lock. It checks
+that it still owns the lease after acquiring the lock before doing work. This
+prevents overlapping event work in the tested lease-expiry case. When a
+process/container dies, PostgreSQL releases its session lock. A later worker
+can reclaim the expired lease and records the unfinished attempt as abandoned.
+
+On successful simulation, a single database transaction verifies lease owner,
+inserts the processed_orders row, marks the event succeeded, and marks the
+attempt succeeded. The unique processed_orders event_id constraint is an
+additional duplicate guard. If the transaction fails before commit, its
+changes roll back together. A stale worker cannot pass the ownership check to
+commit after a replacement owns the event.
+
+On processing error, the worker records the error and closes the attempt as
+retrying or failed. Retry delays grow exponentially (1, 2, 4, 8 seconds, then
+up to a 60-second cap). MAX_ATTEMPTS defaults to 5 per retry generation. After
+that budget is exhausted the event becomes failed. The operations page's
+Retry event action is available for failed events. It resets the per-generation
+attempt counter but keeps lifetime attempt numbering and prior attempt history.
+
+DEMO SIMULATION VALUES
+
+Put one of these optional values in data.simulate:
+
+    omitted or "ok"              Finish successfully.
+    "fail_then_succeed:N"         Fail while lifetime attempt number <= N,
+                                  then succeed. N is a non-negative integer.
+    "always_fail"                 Fail every time until the retry budget ends.
+    "slow:N"                      Wait N seconds (fractional values work),
+                                  then succeed. This exercises lease renewal.
+
+Attempt numbers do not reset after manual retry. For example, after attempts
+1 through 5 fail, the next manual retry is attempt 6. Consequently,
+fail_then_succeed:6 also fails on that retry and succeeds on attempt 7.
+
+API REFERENCE
+
+    GET  /health
+         Checks that the API can query PostgreSQL. Returns {"ok":true}.
+
+    POST /webhooks
+         Accepts {"eventId":"...","type":"...","data":{...}}.
+         Returns HTTP 202 after durable insertion. Duplicate event IDs are
+         accepted idempotently; the first payload wins.
+
+    GET  /events
+         Lists up to the newest 500 events with status, counters, payload,
+         last error, and complete attempt history.
+
+    POST /events/{eventId}/retry
+         Requeues an event only if it is currently failed. Returns 202 on
+         success, 404 if no such event exists, or 409 if it is not failed.
+
+The API enables CORS for the local frontend. The frontend polls the event list
+every two seconds, offers a manual refresh, and displays retry generation,
+attempt detail, errors, and the original payload.
+
+TESTING
+
+The automated Jest tests use the real Compose PostgreSQL instance. Run them
+while Compose is up:
+
+    docker compose exec api npm --prefix backend test
+
+The integration suite checks simultaneous duplicate ingestion and first
+payload preservation, malformed request shapes, competing business writes,
+transaction rollback, manual retry counter behavior, and advisory lock
+serialization. It currently contains 11 test cases.
+
+Useful live checks:
+
+    curl http://localhost:3001/health
+    curl http://localhost:3001/events
+    docker compose ps
+    docker compose logs -f api worker-1 worker-2
+
+In pgAdmin or psql, inspect event states and attempt history with:
+
+    SELECT event_id, status, attempt_count, cycle_attempt_count,
+           retry_generation, lease_owner, lease_until, last_error
+    FROM webhook_events ORDER BY received_at DESC;
+
+    SELECT event_id, attempt_number, worker_id, result, error,
+           started_at, finished_at
+    FROM processing_attempts ORDER BY id DESC;
+
+    SELECT event_id, order_id, processed_at
+    FROM processed_orders ORDER BY processed_at DESC;
+
+To exercise a crash, submit a slow event, identify the worker handling it in
+the attempts table/logs, then stop that worker container. After the lease
+expires, the other worker should recover it. Start the stopped worker again
+with docker compose start worker-1 (or worker-2). Avoid stopping PostgreSQL
+while testing this path, because that changes the failure being tested.
+
+SOURCE MAP
+
+    docker-compose.yml             Five local services and their configuration.
+    Dockerfile                      Shared Node image/build for app services.
+    backend/src/main.ts             NestJS API startup and CORS configuration.
+    backend/src/webhooks.controller.ts HTTP routes and status codes.
+    backend/src/webhooks.service.ts Input validation, durable ingestion,
+                                    event listing, and manual retry.
+    backend/src/database.ts         PostgreSQL schema and transaction helper.
+    backend/src/worker.ts           Claiming, leases, locking, simulation,
+                                    retries, recovery, and atomic completion.
+    backend/test/reliability.spec.ts PostgreSQL integration and reliability tests.
+    frontend/app/page.tsx           Operations dashboard and manual retry UI.
+    README.md                       Concise assessment and submission overview.
+
+KNOWN LIMITATIONS AND NEXT WORK
+
+This is a local assessment application, not a hardened public service. API
+routes have no authentication, authorization, rate limits, signatures, or
+request-size policy. GET /events is capped at 500 and has no pagination or
+filters. Schema creation is idempotent startup SQL rather than versioned
+migrations. The demo action is simulated. A real downstream side effect cannot
+be made atomic with PostgreSQL; the downstream service should accept eventId
+as an idempotency key, or processing should publish through an outbox/inbox.
+Workers rely on a healthy PostgreSQL connection for locks and lease renewal;
+network partitions can create a short interval before a worker detects a lost
+lock connection and cancels its work. The tested local crash and forced-lease
+recovery cases complete without a duplicate processed order.
+
+The current NestJS 10 and Next.js 14 dependency trees have production npm audit
+advisories. Before public exposure, upgrade the framework dependency majors,
+review the resulting dependency tree, and rerun the reliability and live
+acceptance checks. Higher priority follow-up work is authentication and
+webhook signature verification, versioned migrations, pagination/metrics, and
+a real idempotent downstream adapter.

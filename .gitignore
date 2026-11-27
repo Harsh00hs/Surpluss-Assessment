@@ -1,0 +1,11 @@
+node_modules
+**/node_modules
+**/dist
+**/.next
+.env
+.env.*
+!.env.example
+npm-debug.log*
+.npm-cache
+.pg-test-data
+.pg-test.log
